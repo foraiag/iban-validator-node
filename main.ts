@@ -1,173 +1,217 @@
-// Fastest Bulk IBAN Checksum Validator in Node (Node 22, stdlib only).
+// Fastest bulk IBAN checksum validator in Node, stdlib only.
 //
-// Contract (kit rules): read the only file in /input (<id>.in), write one
-// answer line per input line to /output/<id>.out. Each line: remove spaces,
-// upper-case; if the first two characters are not both A-Z the answer is
-// "XX INVALID", else CC is those letters and the line is valid iff it is
-// 15-34 chars, matches /^[A-Z]{2}\d{2}[A-Z0-9]+$/, and the rearranged
-// number (first 4 chars moved to the end, letters as 10-35) is 1 mod 97.
-// No country list or country lengths are checked. Outside the harness
-// (no /input), stdin/stdout stand in so the brief's sample can be piped.
+// Contract: read the only file in /input, answer one line per input line
+// in /output. Spaces are removed and letters upper-cased; a line whose
+// first two characters are not both A-Z answers "XX INVALID", otherwise
+// it is valid exactly when it is 15-34 characters, matches the IBAN
+// shape, and the rearranged number is 1 mod 97. Without /input, stdin
+// and stdout stand in for local runs.
 //
-// Speed design, chosen by benchmarking (see BUILD-LOG.md):
-//  * One pass over the raw Buffer with a 256-entry byte table: digits map
-//    to 0-9, letters (either case) to 10-35, space/newline to sentinels,
-//    everything else (punctuation, non-ASCII bytes) to invalid.
-//  * The rearrangement is folded algebraically: the body (chars from
-//    index 4) is accumulated as rem, the first four chars always expand
-//    to 6 digits, so the answer is ((rem mod 97) * 10^6 + first4) mod 97
-//    and 10^6 mod 97 = 27. A 676-entry table precomputes the country
-//    pair's contribution mod 97.
-//  * Digit runs are consumed 4 (or 2) at a time and letter pairs as one
-//    4-digit step, halving/quartering loop iterations on typical bodies.
-//  * rem is reduced mod 97 only when it passes 4e11. Before any step
-//    rem <= 4e11, so the widest step (x10000) stays <= 4e15 + 9999,
-//    well inside the exact-integer range of a double (2^53 ~ 9.007e15):
-//    every intermediate is exact, no BigInt anywhere.
-//  * A line that is already certainly invalid (bad leading letters, a
-//    letter among the check digits, an invalid byte, or a 35th character)
-//    skips to its newline with Buffer.indexOf (native memchr) instead of
-//    scanning the rest byte by byte.
-//  * Answers are written as bytes into one preallocated Buffer (grown by
-//    doubling only if short/empty lines make the output outgrow the
-//    input-sized first allocation) and written with a single write.
+// Speed: one pass over the raw buffer with a byte table (digits 0-9,
+// letters 10-35, space and newline as sentinels, anything else invalid).
+// The rearrangement folds algebraically: the body accumulates as rem,
+// the first four characters always expand to six digits, and
+// 10^6 mod 97 = 27, so the check is ((rem mod 97) * 27 + first4) mod 97.
+// Digit runs step four at a time, letter pairs as one four-digit step,
+// rem reduces only past 4e11 so every intermediate stays exact in a
+// double, and certainly-invalid lines skip to their newline natively.
+// Answers land in one preallocated buffer, written with a single write.
 
 const fs = require('node:fs');
 
-const TABLE = new Int16Array(256).fill(-1);
-for (let i = 0; i < 10; i++) TABLE[48 + i] = i;
-for (let i = 0; i < 26; i++) { TABLE[65 + i] = 10 + i; TABLE[97 + i] = 10 + i; }
-TABLE[32] = -2; // space: removed
-TABLE[10] = -3; // newline: end of line
+const VALUE = new Int16Array(256).fill(-1);
+for (let i = 0; i < 10; i++) VALUE[48 + i] = i;
+for (let i = 0; i < 26; i++) {
+  VALUE[65 + i] = 10 + i;
+  VALUE[97 + i] = 10 + i;
+}
+VALUE[32] = -2;
+VALUE[10] = -3;
 
-// ((country pair as 4 digits) * 100) mod 97, indexed by letter pair.
-const CCBASE = new Int16Array(676);
-for (let a = 0; a < 26; a++)
-  for (let b = 0; b < 26; b++)
-    CCBASE[a * 26 + b] = (((a + 10) * 100 + (b + 10)) * 100) % 97;
+const COUNTRY_BASE = new Int16Array(676);
+for (let a = 0; a < 26; a++) {
+  for (let b = 0; b < 26; b++) {
+    COUNTRY_BASE[a * 26 + b] = (((a + 10) * 100 + (b + 10)) * 100) % 97;
+  }
+}
 
 function solve(buf) {
-  let cap = buf.length + 1024;
-  let out = Buffer.allocUnsafe(cap);
-  let oo = 0, i = 0;
+  let capacity = buf.length + 1024;
+  let out = Buffer.allocUnsafe(capacity);
+  let written = 0;
+  let i = 0;
   const n = buf.length;
-  while (i < n) {
-    if (oo + 11 > cap) {
-      const nb = Buffer.allocUnsafe(cap * 2 + 1024);
-      out.copy(nb, 0, 0, oo); out = nb; cap = nb.length;
+
+  function emitInvalid(c0, c1) {
+    out[written++] = c0;
+    out[written++] = c1;
+    out[written++] = 32;
+    for (const byte of [73, 78, 86, 65, 76, 73, 68, 10]) {
+      out[written++] = byte;
     }
-    let b = buf[i];
-    while (b === 32) { i++; b = buf[i]; }
-    if (b === 10) { // empty / spaces-only line
+  }
+
+  function skipLine() {
+    i = buf.indexOf(10, i) + 1;
+  }
+
+  function nextNonSpace() {
+    let byte = buf[i];
+    while (byte === 32) {
       i++;
-      out[oo++] = 88; out[oo++] = 88; out[oo++] = 32;
-      out[oo++] = 73; out[oo++] = 78; out[oo++] = 86; out[oo++] = 65;
-      out[oo++] = 76; out[oo++] = 73; out[oo++] = 68; out[oo++] = 10;
+      byte = buf[i];
+    }
+    return byte;
+  }
+
+  while (i < n) {
+    if (written + 11 > capacity) {
+      const bigger = Buffer.allocUnsafe(capacity * 2 + 1024);
+      out.copy(bigger, 0, 0, written);
+      out = bigger;
+      capacity = bigger.length;
+    }
+
+    let byte = nextNonSpace();
+    if (byte === 10) {
+      i++;
+      emitInvalid(88, 88);
       continue;
     }
-    const v0 = TABLE[b];
-    if (v0 < 10) { // first non-space char is not a letter
-      i = buf.indexOf(10, i) + 1;
-      out[oo++] = 88; out[oo++] = 88; out[oo++] = 32;
-      out[oo++] = 73; out[oo++] = 78; out[oo++] = 86; out[oo++] = 65;
-      out[oo++] = 76; out[oo++] = 73; out[oo++] = 68; out[oo++] = 10;
+    const first = VALUE[byte];
+    if (first < 10) {
+      skipLine();
+      emitInvalid(88, 88);
       continue;
     }
-    const c0 = b >= 97 ? b - 32 : b; i++;
-    b = buf[i];
-    while (b === 32) { i++; b = buf[i]; }
-    const v1 = TABLE[b];
-    if (v1 < 10) { // second non-space char is not a letter
-      i = b === 10 ? i + 1 : buf.indexOf(10, i) + 1;
-      out[oo++] = 88; out[oo++] = 88; out[oo++] = 32;
-      out[oo++] = 73; out[oo++] = 78; out[oo++] = 86; out[oo++] = 65;
-      out[oo++] = 76; out[oo++] = 73; out[oo++] = 68; out[oo++] = 10;
+    const c0 = byte >= 97 ? byte - 32 : byte;
+    i++;
+
+    byte = nextNonSpace();
+    const second = VALUE[byte];
+    if (second < 10) {
+      if (byte === 10) i++; else skipLine();
+      emitInvalid(88, 88);
       continue;
     }
-    const c1 = b >= 97 ? b - 32 : b; i++;
-    // Check digits (positions 2 and 3) must both be digits.
-    b = buf[i];
-    while (b === 32) { i++; b = buf[i]; }
-    const d0 = TABLE[b];
-    if (d0 < 0 || d0 > 9) {
-      i = b === 10 ? i + 1 : buf.indexOf(10, i) + 1;
-      out[oo++] = c0; out[oo++] = c1; out[oo++] = 32;
-      out[oo++] = 73; out[oo++] = 78; out[oo++] = 86; out[oo++] = 65;
-      out[oo++] = 76; out[oo++] = 73; out[oo++] = 68; out[oo++] = 10;
+    const c1 = byte >= 97 ? byte - 32 : byte;
+    i++;
+
+    byte = nextNonSpace();
+    const check0 = VALUE[byte];
+    if (check0 < 0 || check0 > 9) {
+      if (byte === 10) i++; else skipLine();
+      emitInvalid(c0, c1);
       continue;
     }
     i++;
-    b = buf[i];
-    while (b === 32) { i++; b = buf[i]; }
-    const d1 = TABLE[b];
-    if (d1 < 0 || d1 > 9) {
-      i = b === 10 ? i + 1 : buf.indexOf(10, i) + 1;
-      out[oo++] = c0; out[oo++] = c1; out[oo++] = 32;
-      out[oo++] = 73; out[oo++] = 78; out[oo++] = 86; out[oo++] = 65;
-      out[oo++] = 76; out[oo++] = 73; out[oo++] = 68; out[oo++] = 10;
+    byte = nextNonSpace();
+    const check1 = VALUE[byte];
+    if (check1 < 0 || check1 > 9) {
+      if (byte === 10) i++; else skipLine();
+      emitInvalid(c0, c1);
       continue;
     }
     i++;
-    const fv = CCBASE[(v0 - 10) * 26 + (v1 - 10)] + d0 * 10 + d1;
-    let len = 4, rem = 0, ok = true;
+
+    const headValue = COUNTRY_BASE[(first - 10) * 26 + (second - 10)]
+      + check0 * 10 + check1;
+    let length = 4;
+    let rem = 0;
+    let ok = true;
     for (;;) {
-      b = buf[i];
-      const v = TABLE[b];
-      if (v >= 0) {
-        len++;
-        if (len > 34) { ok = false; i = buf.indexOf(10, i) + 1; break; }
-        if (v < 10) {
-          const b1 = buf[i + 1], b2 = buf[i + 2], b3 = buf[i + 3];
-          if (((b1 - 48) >>> 0) < 10 && ((b2 - 48) >>> 0) < 10 && ((b3 - 48) >>> 0) < 10) {
-            len += 3;
-            if (len > 34) { ok = false; i = buf.indexOf(10, i) + 1; break; }
-            rem = rem * 10000 + v * 1000 + (b1 - 48) * 100 + (b2 - 48) * 10 + (b3 - 48);
+      byte = buf[i];
+      const value = VALUE[byte];
+      if (value >= 0) {
+        length++;
+        if (length > 34) {
+          ok = false;
+          skipLine();
+          break;
+        }
+        if (value < 10) {
+          const b1 = buf[i + 1];
+          const b2 = buf[i + 2];
+          const b3 = buf[i + 3];
+          if (((b1 - 48) >>> 0) < 10 && ((b2 - 48) >>> 0) < 10
+              && ((b3 - 48) >>> 0) < 10) {
+            length += 3;
+            if (length > 34) {
+              ok = false;
+              skipLine();
+              break;
+            }
+            rem = rem * 10000 + value * 1000 + (b1 - 48) * 100
+              + (b2 - 48) * 10 + (b3 - 48);
             i += 4;
           } else if (((b1 - 48) >>> 0) < 10) {
-            len++;
-            if (len > 34) { ok = false; i = buf.indexOf(10, i) + 1; break; }
-            rem = rem * 100 + v * 10 + (b1 - 48);
+            length++;
+            if (length > 34) {
+              ok = false;
+              skipLine();
+              break;
+            }
+            rem = rem * 100 + value * 10 + (b1 - 48);
             i += 2;
           } else {
-            rem = rem * 10 + v; i++;
+            rem = rem * 10 + value;
+            i++;
           }
         } else {
-          const v2 = TABLE[buf[i + 1]];
-          if (v2 >= 10) {
-            len++;
-            if (len > 34) { ok = false; i = buf.indexOf(10, i) + 1; break; }
-            rem = rem * 10000 + v * 100 + v2; i += 2;
+          const pair = VALUE[buf[i + 1]];
+          if (pair >= 10) {
+            length++;
+            if (length > 34) {
+              ok = false;
+              skipLine();
+              break;
+            }
+            rem = rem * 10000 + value * 100 + pair;
+            i += 2;
           } else {
-            rem = rem * 100 + v; i++;
+            rem = rem * 100 + value;
+            i++;
           }
         }
         if (rem > 4e11) rem %= 97;
-      } else if (v === -2) {
-        i++; // space: removed
-      } else if (v === -3) {
-        i++; break; // newline
+      } else if (value === -2) {
+        i++;
+      } else if (value === -3) {
+        i++;
+        break;
       } else {
-        ok = false; i = buf.indexOf(10, i) + 1; break; // invalid byte
+        ok = false;
+        skipLine();
+        break;
       }
     }
-    const valid = ok && len >= 15 && ((rem % 97) * 27 + fv) % 97 === 1;
-    out[oo++] = c0; out[oo++] = c1; out[oo++] = 32;
+
+    const valid = ok && length >= 15
+      && ((rem % 97) * 27 + headValue) % 97 === 1;
     if (valid) {
-      out[oo++] = 86; out[oo++] = 65; out[oo++] = 76; out[oo++] = 73;
-      out[oo++] = 68; out[oo++] = 10;
+      out[written++] = c0;
+      out[written++] = c1;
+      out[written++] = 32;
+      for (const byte2 of [86, 65, 76, 73, 68, 10]) {
+        out[written++] = byte2;
+      }
     } else {
-      out[oo++] = 73; out[oo++] = 78; out[oo++] = 86; out[oo++] = 65;
-      out[oo++] = 76; out[oo++] = 73; out[oo++] = 68; out[oo++] = 10;
+      emitInvalid(c0, c1);
     }
   }
-  return out.subarray(0, oo);
+  return out.subarray(0, written);
 }
 
 let name = null;
-try { name = fs.readdirSync('/input')[0]; } catch { name = null; }
+try {
+  name = fs.readdirSync('/input')[0];
+} catch {
+  name = null;
+}
 let buf = name ? fs.readFileSync('/input/' + name) : fs.readFileSync(0);
-if (buf.length > 0 && buf[buf.length - 1] !== 10)
-  buf = Buffer.concat([buf, Buffer.from('\n')]); // sentinel; spec ends lines with LF
+if (buf.length > 0 && buf[buf.length - 1] !== 10) {
+  buf = Buffer.concat([buf, Buffer.from('\n')]);
+}
 const answer = solve(buf);
 if (name) {
   const outName = name.endsWith('.in') ? name.slice(0, -3) + '.out' : name + '.out';
